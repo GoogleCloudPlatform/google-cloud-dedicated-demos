@@ -44,12 +44,13 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 else
     STAGE_DIR=$(mktemp -d)
     trap 'rm -rf "$STAGE_DIR" /tmp/app_layer.tar.gz' EXIT
-    mkdir -p "$STAGE_DIR/usr/local/lib/python3.12/site-packages" "$STAGE_DIR/app" "$STAGE_DIR/tmp/fastembed_cache"
+    mkdir -p "$STAGE_DIR/usr/local/lib/python3.12/site-packages" "$STAGE_DIR/usr/local/bin" "$STAGE_DIR/app" "$STAGE_DIR/tmp/fastembed_cache"
     pip3 install --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --only-binary=:all: --target "$STAGE_DIR/usr/local/lib/python3.12/site-packages" --no-cache-dir flask werkzeug google-cloud-bigquery google-cloud-storage google-auth requests gunicorn fastembed numpy
+    cp -r "$STAGE_DIR/usr/local/lib/python3.12/site-packages/bin/"* "$STAGE_DIR/usr/local/bin/" 2>/dev/null || true
     cp -r "$BASE_DIR/app/"* "$STAGE_DIR/app/"
     [[ -d /tmp/fastembed_cache ]] && cp -r /tmp/fastembed_cache/* "$STAGE_DIR/tmp/fastembed_cache/" || true
     tar -C "$STAGE_DIR" -czf /tmp/app_layer.tar.gz .
     gcloud auth print-access-token | crane auth login "$REGISTRY_HOST" -u oauth2accesstoken --password-stdin
     crane append --platform linux/amd64 -b "docker.io/library/python:3.12-slim" -f /tmp/app_layer.tar.gz -t "$REMOTE_IMAGE"
-    crane mutate "$REMOTE_IMAGE" --workdir /app --env FLASK_APP=app.py --env FLASK_ENV=production --env PYTHONUNBUFFERED=1 --env FASTEMBED_CACHE_PATH=/tmp/fastembed_cache --cmd "python,app.py"
+    crane mutate "$REMOTE_IMAGE" --workdir /app --env FLASK_APP=app.py --env FLASK_ENV=production --env PYTHONUNBUFFERED=1 --env FASTEMBED_CACHE_PATH=/tmp/fastembed_cache --cmd "gunicorn,--config,gunicorn.conf.py,app:app"
 fi

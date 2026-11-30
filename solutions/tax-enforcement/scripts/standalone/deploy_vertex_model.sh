@@ -34,7 +34,7 @@ echo "Checking for existing Gemini Platform endpoint '$ENDPOINT_DISPLAY_NAME' in
 EXISTING_ENDPOINT_IDS=$(gcloud ai endpoints list \
     --region="$VERTEX_REGION" \
     --project="$GCP_PROJECT_ID" \
-    --filter="displayName:${ENDPOINT_DISPLAY_NAME} OR displayName~^mistral" \
+    --filter="displayName=\"${ENDPOINT_DISPLAY_NAME}\"" \
     --format="value(name.basename())" 2>/dev/null || true)
 
 for ep_id in $EXISTING_ENDPOINT_IDS; do

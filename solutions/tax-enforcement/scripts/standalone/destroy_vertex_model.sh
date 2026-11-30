@@ -28,10 +28,12 @@ if [[ -z "$GCP_PROJECT_ID" || -z "$VERTEX_REGION" ]]; then
     exit 0
 fi
 
+ENDPOINT_DISPLAY_NAME="${VERTEX_ENDPOINT_DISPLAY_NAME:-mistral-medium-endpoint}"
+
 ENDPOINT_IDS=$(gcloud ai endpoints list \
     --region="$VERTEX_REGION" \
     --project="$GCP_PROJECT_ID" \
-    --filter="displayName:mistral-medium-endpoint OR displayName~^mistral" \
+    --filter="displayName=\"${ENDPOINT_DISPLAY_NAME}\"" \
     --format="value(name.basename())" 2>/dev/null || true)
 
 for ENDPOINT_ID in $ENDPOINT_IDS; do
@@ -39,7 +41,11 @@ for ENDPOINT_ID in $ENDPOINT_IDS; do
     DEPLOYED_MODEL_IDS=$(gcloud ai endpoints describe "$ENDPOINT_ID" \
         --region="$VERTEX_REGION" \
         --project="$GCP_PROJECT_ID" \
-        --format="value(deployedModels[].id)" 2>/dev/null || true)
+        --format="value(deployedModels[].id)" 2>/dev/null | tr ';' '\n' || true)
+    DEPLOYED_MODELS=$(gcloud ai endpoints describe "$ENDPOINT_ID" \
+        --region="$VERTEX_REGION" \
+        --project="$GCP_PROJECT_ID" \
+        --format="value(deployedModels[].model)" 2>/dev/null | tr ';' '\n' || true)
 
     for DEPLOYED_MODEL_ID in $DEPLOYED_MODEL_IDS; do
         [[ -z "$DEPLOYED_MODEL_ID" ]] && continue
@@ -56,20 +62,16 @@ for ENDPOINT_ID in $ENDPOINT_IDS; do
         --region="$VERTEX_REGION" \
         --project="$GCP_PROJECT_ID" \
         --quiet 2>/dev/null || true
-done
 
-MODEL_IDS=$(gcloud ai models list \
-    --region="$VERTEX_REGION" \
-    --project="$GCP_PROJECT_ID" \
-    --format="value(name.basename())" 2>/dev/null || true)
-
-for MODEL_ID in $MODEL_IDS; do
-    [[ -z "$MODEL_ID" ]] && continue
-    echo "Deleting Gemini Platform model $MODEL_ID..."
-    gcloud ai models delete "$MODEL_ID" \
-        --region="$VERTEX_REGION" \
-        --project="$GCP_PROJECT_ID" \
-        --quiet 2>/dev/null || true
+    for MODEL_NAME in $DEPLOYED_MODELS; do
+        [[ -z "$MODEL_NAME" ]] && continue
+        MODEL_ID=$(basename "$MODEL_NAME")
+        echo "Deleting Gemini Platform model $MODEL_ID..."
+        gcloud ai models delete "$MODEL_ID" \
+            --region="$VERTEX_REGION" \
+            --project="$GCP_PROJECT_ID" \
+            --quiet 2>/dev/null || true
+    done
 done
 
 rm -f "$BASE_DIR/.vertex_endpoint_id"
