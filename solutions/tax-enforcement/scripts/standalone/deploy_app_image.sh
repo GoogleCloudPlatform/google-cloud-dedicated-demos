@@ -45,7 +45,7 @@ else
     STAGE_DIR=$(mktemp -d)
     trap 'rm -rf "$STAGE_DIR" /tmp/app_layer.tar.gz' EXIT
     mkdir -p "$STAGE_DIR/usr/local/lib/python3.12/site-packages" "$STAGE_DIR/usr/local/bin" "$STAGE_DIR/app" "$STAGE_DIR/tmp/fastembed_cache"
-    pip3 install --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --only-binary=:all: --target "$STAGE_DIR/usr/local/lib/python3.12/site-packages" --no-cache-dir flask werkzeug google-cloud-bigquery google-cloud-storage google-auth requests gunicorn fastembed numpy
+    pip3 install --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --only-binary=:all: --target "$STAGE_DIR/usr/local/lib/python3.12/site-packages" --no-cache-dir --require-hashes -r "$BASE_DIR/app/requirements.txt"
     cp -r "$STAGE_DIR/usr/local/lib/python3.12/site-packages/bin/"* "$STAGE_DIR/usr/local/bin/" 2>/dev/null || true
     cp -r "$BASE_DIR/app/"* "$STAGE_DIR/app/"
     [[ -d /tmp/fastembed_cache ]] && cp -r /tmp/fastembed_cache/* "$STAGE_DIR/tmp/fastembed_cache/" || true
