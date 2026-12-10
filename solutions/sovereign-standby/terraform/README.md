@@ -29,7 +29,7 @@ Attribute             | Type      | Default | Description & Federation Rationale
 :-------------------- | :-------- | :------ | :---------------------------------
 `enable_auth`         | `boolean` | `false` | Controls Workforce Identity Federation deployment ([`modules/auth`](modules/auth)). Provisions Workforce Pool, IdP, and IAM bindings for federated single sign-on across universes.
 `enable_network`      | `boolean` | `true`  | Controls dual-universe VPC network deployment ([`modules/network`](modules/network)). Provisions subnets, HA VPN gateways, Cloud Routers, Cloud NAT, PSC endpoints, and Private DNS.
-`enable_sts`          | `boolean` | `false` | Controls Storage Transfer Service deployment ([`modules/sts`](modules/sts)). Deploys a private agent VM in GCD and transfer jobs in GCP for cross-universe GCS object replication.
+`enable_sts`          | `boolean` | `false` | Controls Storage Transfer Service deployment ([`modules/sts`](modules/sts)). In GCP, enables the IAM API and creates the source bucket and a read-only HMAC key (S3-compatible source). In GCD, enables the Storage Transfer, Pub/Sub, and IAM APIs and creates the agent pool, the on-demand transfer job, the destination bucket, a dedicated agent service account, a private bucket that hands the S3 credentials to the agent VM, and the private agent VM, which runs as the agent service account (no service account key). Enable it in both universes.
 `enable_cloudsql`     | `boolean` | `true`  | Controls PostgreSQL database provisioning ([`modules/postgresql`](modules/postgresql)). Provisions Cloud SQL with `pglogical` replication flags for Option 1 DB synchronization.
 `enable_app`          | `boolean` | `true`  | Controls GKE cluster provisioning ([`modules/gke`](modules/gke)). Deploys a GKE cluster to host Bank of Anthos banking microservices.
 `enable_monitoring`   | `boolean` | `false` | Controls Cloud Monitoring dashboard ([`modules/monitoring`](modules/monitoring)). Provisions a dashboard tracking cross-universe VPN and ingress LoadBalancer telemetry (GCP only).
@@ -48,7 +48,7 @@ Attribute                 | Type      | Example / Expected Value                
 `general.org_id`          | `string`  | `"123456789012"`                                              | Numeric Google Cloud Organization ID. Required for Workforce Identity Pool parent binding and org-level IAM policies.
 `general.project_id`      | `string`  | `"my-project"`                                                | Target project ID where Terraform resources are created for the respective cloud universe.
 `general.prefix`          | `string`  | `"fed-demo"`                                                  | Short resource naming prefix prepended to provisioned resource names to avoid collisions across environments.
-`general.is_gcp`          | `boolean` | `true` (GCP) / `false` (GCD)                                  | Environment indicator flag. Adjusts universe-specific logic for Private DNS resolution, STS control plane vs data plane roles, and IAM permissions.
+`general.is_gcp`          | `boolean` | `true` (GCP) / `false` (GCD)                                  | Environment indicator flag. Adjusts universe-specific logic for Private DNS resolution, STS source (GCP) vs transfer (GCD) roles, and IAM permissions.
 
 --------------------------------------------------------------------------------
 
@@ -97,18 +97,22 @@ Attribute                    | Type     | Example / Expected Value | Description
 
 ## 5. Storage Transfer Service Settings (`gcs`)
 
-Configures object storage buckets and automated background file transfer agents
-for cross-universe asset replication.
+Configures the cross-universe asset replication. The transfer job, agent pool,
+and agent VM run in GCD and read the GCP bucket as an S3-compatible source over
+the HA VPN. The GCP apply writes the S3 connection details, including the HMAC
+key, to `envs/gcd/sts-s3-source-keys.json` (mode `0600`, ignored by Git), so
+apply GCP before GCD. The GCD apply stores the S3 credentials in the private
+bucket `<prefix>sts-agent-secrets`, which the agent VM reads at boot.
 
-Attribute                  | Type     | Example / Expected Value | Description & Federation Rationale
-:------------------------- | :------- | :----------------------- | :---------------------------------
-`gcs.source_bucket_name`   | `string` | `"gcp-source-bucket"`    | Source GCS bucket name in GCP containing files to replicate.
-`gcs.dest_bucket_name`     | `string` | `"gcd-dest-bucket"`      | Destination GCS bucket name in GCD receiving replicated assets.
-`gcs.dest_bucket_location` | `string` | `"u-germany-northeast1"` | Regional location of the sovereign destination GCS bucket in GCD.
-`gcs.gcp_project_id`       | `string` | `"my-gcp-project"`       | Project ID of the GCP Control Plane where the central STS transfer job and agent pool are managed.
-`gcs.agent_pool_name`      | `string` | `"sts-agent-pool"`       | Logical name of the Storage Transfer Service Agent Pool.
-`gcs.transfer_job_name`    | `string` | `"gcs-to-gcs-transfer"`  | Identifier for the scheduled on-demand STS transfer job configured in GCP.
-`gcs.sts_agent_vm_name`    | `string` | `"sts-agent-vm"`         | Instance name of the Compute Engine VM running the containerized STS agent in GCD.
+Attribute                  | Type     | Example / Expected Value                            | Description & Federation Rationale
+:------------------------- | :------- | :-------------------------------------------------- | :---------------------------------
+`gcs.source_bucket_name`   | `string` | `"source-bucket"`                                   | **GCP.** Source bucket that the GCD agent reads through the Cloud Storage XML (S3-compatible) API with a read-only HMAC key.
+`gcs.dest_bucket_name`     | `string` | `"destination-bucket"`                              | **GCD.** Destination bucket that the agent writes to directly.
+`gcs.dest_bucket_location` | `string` | `"u-germany-northeast1"`                            | **GCD.** Regional location of the sovereign destination bucket.
+`gcs.agent_pool_name`      | `string` | `"sts-agent-pool"` (default)                        | **GCD.** Name of the Storage Transfer Service agent pool.
+`gcs.transfer_job_name`    | `string` | `"gcs-to-gcs-over-s3-on-demand"` (default)          | **GCD.** Name of the on-demand S3-compatible to Cloud Storage transfer job. Must not start with `OPI`, which STS reserves for POSIX transfers.
+`gcs.sts_agent_vm_name`    | `string` | `"sts-agent-vm"`                                    | **GCD.** Instance name of the Compute Engine VM that runs the containerized STS agent.
+`gcs.agent_image`          | `string` | `"gcr.io/cloud-ingest/tsop-agent:latest"` (default) | **GCD, optional.** Agent container image, pulled through Cloud NAT. The agent updates its binary from the storage endpoint of the GCD universe.
 
 --------------------------------------------------------------------------------
 

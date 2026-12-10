@@ -21,6 +21,11 @@ locals {
 provider "google" {
   universe_domain = local.config.general.universe_domain
   project         = local.config.general.project_id
+  # Charge API quota to the deployment project instead of the project tied to
+  # the workforce-identity credentials. User-quota APIs such as Storage Transfer
+  # reject calls when they aren't enabled in that other project.
+  user_project_override = true
+  billing_project       = local.config.general.project_id
 }
 
 module "core" {

@@ -15,13 +15,18 @@
 # limitations under the License.
 #
 output "source_bucket_name" {
-  description = "The name of the created source bucket"
+  description = "The name of the S3-compatible source bucket (GCP)"
   value       = length(google_storage_bucket.source_bucket) > 0 ? google_storage_bucket.source_bucket[0].name : null
 }
 
 output "transfer_job_name" {
-  description = "The name of the created transfer job"
-  value       = length(google_storage_transfer_job.gcs_to_posix_job) > 0 ? google_storage_transfer_job.gcs_to_posix_job[0].name : null
+  description = "The name of the S3-compatible to Cloud Storage transfer job (GCD)"
+  value       = length(google_storage_transfer_job.s3_to_gcs_job) > 0 ? google_storage_transfer_job.s3_to_gcs_job[0].name : null
+}
+
+output "agent_pool_name" {
+  description = "The name of the Storage Transfer Service agent pool (GCD)"
+  value       = length(google_storage_transfer_agent_pool.agent_pool) > 0 ? google_storage_transfer_agent_pool.agent_pool[0].name : null
 }
 
 output "dest_bucket_name" {

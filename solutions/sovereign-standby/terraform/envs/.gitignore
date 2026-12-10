@@ -1,2 +1,4 @@
 defaults.yaml
+# Legacy: GCP service account key written by the earlier gcsfuse-based STS flow
 sts-agent-reader-key.json
+sts-s3-source-keys.json

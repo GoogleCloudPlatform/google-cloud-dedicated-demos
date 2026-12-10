@@ -60,21 +60,22 @@ module "sts" {
   count  = lookup(var.config, "enable_sts", false) ? 1 : 0
   source = "../sts"
 
-  prefix                   = var.config.general.prefix
-  enable_sts_control_plane = lookup(var.config, "enable_sts", false) && var.config.general.is_gcp
-  enable_sts_data_plane    = lookup(var.config, "enable_sts", false) && !var.config.general.is_gcp
-  project_id               = var.config.general.project_id
-  gcp_project_id           = try(var.config.gcs.gcp_project_id, "")
-  zone                     = try(var.config.network.zone, "")
-  subnet_id                = length(module.network) > 0 ? module.network[0].subnet_id : ""
-  vm_machine_type          = try(var.config.network.vm_machine_type, "n1-standard-1")
-  vm_image                 = try(var.config.network.vm_image, "debian-cloud/debian-12")
-  sts_agent_vm_name        = try(var.config.gcs.sts_agent_vm_name, "sts-agent-vm")
-  source_bucket_name       = try(var.config.gcs.source_bucket_name, "")
-  dest_bucket_name         = try(var.config.gcs.dest_bucket_name, "")
-  dest_bucket_location     = try(var.config.gcs.dest_bucket_location, "")
-  agent_pool_name          = try(var.config.gcs.agent_pool_name, "")
-  transfer_job_name        = try(var.config.gcs.transfer_job_name, "")
+  prefix                 = var.config.general.prefix
+  enable_sts_source      = var.config.general.is_gcp
+  enable_sts_destination = !var.config.general.is_gcp
+  project_id             = var.config.general.project_id
+  universe_domain        = var.config.general.universe_domain
+  zone                   = try(var.config.network.zone, "")
+  subnet_id              = length(module.network) > 0 ? module.network[0].subnet_id : ""
+  vm_machine_type        = try(var.config.network.vm_machine_type, "n1-standard-1")
+  vm_image               = try(var.config.network.vm_image, "debian-cloud/debian-12")
+  sts_agent_vm_name      = try(var.config.gcs.sts_agent_vm_name, "sts-agent-vm")
+  agent_image            = try(var.config.gcs.agent_image, null)
+  source_bucket_name     = try(var.config.gcs.source_bucket_name, "")
+  dest_bucket_name       = try(var.config.gcs.dest_bucket_name, "")
+  dest_bucket_location   = try(var.config.gcs.dest_bucket_location, "")
+  agent_pool_name        = try(var.config.gcs.agent_pool_name, null)
+  transfer_job_name      = try(var.config.gcs.transfer_job_name, null)
 }
 
 module "gke" {

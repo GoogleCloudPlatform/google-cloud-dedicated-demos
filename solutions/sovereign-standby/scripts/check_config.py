@@ -22,6 +22,8 @@ Usage: just check-config
 Checks:
   * modules that need networking (cloudsql, app, sts) have it enabled;
   * networking is enabled in both universes or in neither;
+  * STS is enabled in both universes or in neither (the GCD transfer job reads
+    the S3-compatible source that the GCP side creates);
   * BGP link-local addresses are valid /30 peers;
   * "local" values in one universe mirror "remote"/"peer" values in the other.
 """
@@ -80,6 +82,10 @@ def validate(envs: dict[str, dict]) -> list[str]:
         for module in MODULES_REQUIRING_NETWORK:
             if cfg.get(f"enable_{module}"):
                 errors.append(f"[{env}] enable_{module} requires enable_network: true")
+
+    sts_enabled = {env: bool(cfg.get("enable_sts")) for env, cfg in envs.items()}
+    if len(set(sts_enabled.values())) > 1:
+        errors.append(f"enable_sts must match in both universes (got {sts_enabled})")
 
     network_enabled = {env: bool(cfg.get("enable_network")) for env, cfg in envs.items()}
     if len(set(network_enabled.values())) > 1:

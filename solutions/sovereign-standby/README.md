@@ -26,6 +26,7 @@
   - [6. Promotion (`just promote`)](#6-promotion-just-promote)
   - [7. Resource Cleanup (`just destroy` and `just destroy-k8s`)](#7-resource-cleanup-just-destroy-and-just-destroy-k8s)
 - [Storage Transfer Service (STS)](#storage-transfer-service-sts)
+  - [STS Credential Handling](#sts-credential-handling)
   - [STS Transfer Verification](#sts-transfer-verification)
   - [Debugging Agent Connection](#debugging-agent-connection)
 
@@ -105,7 +106,7 @@ Component | Tech | Purpose
 :--- | :--- | :---
 **Microservices** | GKE | Identical "Bank of Anthos" containerized banking applications running in the two universes.
 **Database** | AlloyDB Omni **or** Cloud SQL | High-performance PostgreSQL ledger using Write Ahead Log (WAL) streaming for cross-universe transaction synchronization **or** Managed PostgreSQL database using pglogical replication for transaction ledger mirroring.
-**Storage & Sync** | Cloud Storage Transfer Service running in Google Cloud | Secure object storage repositories and automated background transfer agent for assets and backups.
+**Storage & Sync** | Storage Transfer Service running in Google Cloud Dedicated | Agent-based transfer that copies assets and backups from the Google Cloud bucket (S3-compatible source) to the Google Cloud Dedicated bucket over the HA VPN.
 **Networking** | HA VPN and Private Service Connect | Encrypted cross-universe network bridge and Private Service Connect outbound endpoints.
 **Identity** | Workforce Identity Federation and an external identity provider | Federated identity provider integration enabling unified single sign-on across universes.
 **Orchestration** | Terraform & Helm | Automated infrastructure provisioning scripts and Kubernetes Helm chart packaging.
@@ -149,9 +150,10 @@ Folder | Description
   DNS switching and traffic rerouting are not included and must be managed
   externally by the user.
 - **Storage Transfer & Agent Dependencies**: Object replication via Storage
-  Transfer Service (STS) relies on background VM agents and Cloud Storage FUSE
-  mounts. Failures in agent startup scripts, docker container crashes, or
-  permission shifts can disrupt file synchronization.
+  Transfer Service (STS) relies on a single agent VM in Google Cloud Dedicated
+  that reads the Google Cloud bucket over the HA VPN with an HMAC key. Agent
+  startup failures, container crashes, a broken VPN, or permission changes can
+  disrupt file synchronization. The transfer job runs only on demand.
 - **Monitoring Data Latency**: Metrics displayed on the cross-universe
   monitoring dashboard for VPN telemetry and ingress traffic experience an
   inherent processing delay of approximately 5 minutes.
@@ -618,47 +620,83 @@ Tear down resources cleanly for an environment:
 
 ## Storage Transfer Service (STS)
 
-The baseline deployment automatically provisions the private VM in Universe B and
-boots the Dockerized STS Agent container (which mounts the destination GCS
-bucket using GCSFuse). No manual installation of the agent or mounting is
-required.
+Storage Transfer Service runs in Google Cloud Dedicated (GCD). The transfer job
+and the agent pool live in the GCD project, and a private agent VM in GCD runs
+the containerized transfer agent:
+
+- **Source**: The GCP bucket, read as an S3-compatible source through the Cloud
+  Storage XML API (`storage.googleapis.com`) with a read-only HMAC key. The
+  private DNS zone in GCD resolves this endpoint to the GCP Private Service
+  Connect IP, so the data travels over the HA VPN.
+- **Destination**: The GCD bucket. The agent writes to it directly, without a
+  Cloud Storage FUSE mount.
+- **Control plane**: The agent registers with the GCD agent pool as a dedicated
+  GCD service account (`<prefix>sts-agent`). The agent VM runs as this service
+  account, and the agent gets its tokens from the metadata server, so no
+  service account key exists.
+
+The baseline deployment provisions all of this automatically. Apply
+`terraform/envs/gcp` before `terraform/envs/gcd`: the GCP apply creates the HMAC
+key and writes the S3 connection details to
+`terraform/envs/gcd/sts-s3-source-keys.json` (mode `0600`, ignored by Git), and
+the GCD apply hands the HMAC key to the agent VM through a private GCD bucket.
+The transfer job runs only when you trigger it.
+
+### STS Credential Handling
+
+This PoC uses one long-lived secret, the HMAC key of the GCP source bucket. The
+agent needs no service account key. Keep in mind where the HMAC key is stored:
+
+- **Operator workstation**: Both Terraform state files and
+  `terraform/envs/gcd/sts-s3-source-keys.json` contain it in plaintext. Protect
+  these files, including the `terraform.tfstate.backup` copies, or keep the
+  state in a remote backend with restricted access.
+- **GCD secrets bucket**: The private bucket `<prefix>sts-agent-secrets` holds
+  it as `s3.env`. The bucket enforces public access prevention and grants
+  object read access only to `<prefix>sts-agent`, although project-level Cloud
+  Storage roles still apply. The key isn't in the instance metadata, so
+  principals with `compute.instances.get` can't read it.
+- **Agent VM**: The startup script copies it to `/opt/sts-agent/s3.env`, which
+  only root can read. The VM runs as `<prefix>sts-agent` with the
+  `cloud-platform` scope, so any process on the VM can act as that service
+  account within its IAM roles, for example to read the secrets bucket or write
+  to the destination bucket. Restrict SSH access to the VM.
 
 ### STS Transfer Verification
 
-1. **Verify Agent Connection**: Verify that the private agent has successfully
-   connected to the control plane in standard GCP (Universe A).
+1. **Verify Agent Connection**: In the **GCD Console**, go to **Storage Transfer
+   Service** -> **Agent pools** and select your pool. The agent shows as
+   **Connected** a few minutes after the GCD apply. The agent connects to the
+   GCD control plane directly, so this step doesn't require the HA VPN.
 
-   You should check the **GCP Console** under **Storage Transfer Service** ->
-   **Agent pools** (selecting your pool name).
-
-2. **Trigger Transfer**: Upload a test file to the standard GCP source bucket,
-   then trigger the on-demand transfer job from the UI, or if you prefer,
-   trigger it from the command line:
+2. **Upload a Test File**: Authenticate to GCP and copy a file to the source
+   bucket:
 
    ```bash
-   # Authenticate to GCP Universe
-   # Retrieve GCP project, source bucket name, and transfer job name:
    GCP_PROJECT_ID=$(cd terraform/envs/gcp && terraform output -raw project_id)
    SOURCE_BUCKET_NAME=$(cd terraform/envs/gcp && terraform output -raw source_bucket_name)
-   TRANSFER_JOB_NAME=$(cd terraform/envs/gcp && terraform output -raw transfer_job_name)
 
-   # Create and copy a test file to the source bucket:
    echo "Replication Test" > test-replicate.txt
    gcloud storage cp test-replicate.txt \
      gs://"$SOURCE_BUCKET_NAME"/test-replicate.txt \
      --project="$GCP_PROJECT_ID"
-
-   # Trigger the on-demand job:
-   gcloud transfer jobs run "$TRANSFER_JOB_NAME" --project="$GCP_PROJECT_ID"
    ```
 
-3. **Verify File Replicated**: Verify the file appears in the destination bucket
-   from the UI or if you prefer, from the command line:
+3. **Trigger the Transfer**: Authenticate to GCD and run the on-demand job from
+   the UI or the command line. Reading the source requires the HA VPN tunnels
+   from deployment Step 2:
 
    ```bash
-   # Authenticate to GCD Universe
-   # Retrieve GCD destination bucket name and project ID from terraform outputs:
    GCD_PROJECT_ID=$(cd terraform/envs/gcd && terraform output -raw project_id)
+   TRANSFER_JOB_NAME=$(cd terraform/envs/gcd && terraform output -raw transfer_job_name)
+
+   gcloud transfer jobs run "$TRANSFER_JOB_NAME" --project="$GCD_PROJECT_ID"
+   gcloud transfer jobs monitor "$TRANSFER_JOB_NAME" --project="$GCD_PROJECT_ID"
+   ```
+
+4. **Verify File Replicated**: List the destination bucket in GCD:
+
+   ```bash
    DEST_BUCKET_NAME=$(cd terraform/envs/gcd && terraform output -raw dest_bucket_name)
 
    gcloud storage ls gs://"$DEST_BUCKET_NAME" --project="$GCD_PROJECT_ID"
@@ -666,52 +704,56 @@ required.
 
 ### Debugging Agent Connection
 
-   If the UI indicates that the agent is not connected, you can investigate
-   the private STS Agent VM in Universe B (GCD) by connecting to it via SSH.
+If the agent isn't connected or a transfer fails, connect to the private STS
+agent VM in GCD with SSH and check the following:
 
-   Once connected to the STS Agent VM, check the following:
+- **Container Status & Logs**: Verify that the `sts-agent` Docker container is
+  running, and inspect its logs:
 
-- **Container Status & Logs**: Verify whether the `sts-agent` Docker
-     container is running, stopped, or restarting:
+  ```bash
+  sudo docker ps -a | grep sts-agent
+  sudo docker logs sts-agent
+  sudo ls -l /var/log/sts_agent_logs
+  ```
 
-     ```bash
-     sudo docker ps -a | grep sts-agent
-     sudo docker logs sts-agent
-     ```
+- **Startup Script Logs**: Check whether package installation, the image pull,
+  or the bootstrap failed. You can inspect these logs in the **GCD Console**
+  under the VM details (**Logs** -> **Serial port 1 (console)**), or on the VM:
 
-- **Startup Script Logs**: Check if package installation, Docker pull, or
-     bootstrap failed. You can inspect these logs directly in the **Cloud
-     Console** under the VM details (**Logs** -> **Serial port 1 (console)**),
-     or via SSH on the VM:
+  ```bash
+  sudo cat /var/log/sts-agent-startup.log
+  ```
 
-     ```bash
-     sudo cat /var/log/sts-agent-startup.log
-     ```
+- **Agent Identity and S3 Source Credentials**: The agent authenticates as the
+  VM's service account, so the VM must run as `<prefix>sts-agent` with the
+  `cloud-platform` scope. Ensure that `/opt/sts-agent/s3.env` exists and isn't
+  empty. The startup script reads it from the `<prefix>sts-agent-secrets`
+  bucket at every boot. If it can't read the bucket, it logs a warning and
+  reuses the file of the previous boot. If the startup log reports an
+  incomplete `s3.env`, apply `terraform/envs/gcp` and then `terraform/envs/gcd`
+  again. A new HMAC key re-creates the agent VM. If the agent logs report
+  `credsfile is empty. TPC universes require a creds file`, the agent version
+  in your universe still requires a service account key, which this solution
+  doesn't create.
 
-- **Service Account Credentials**: Ensure `/opt/creds/key.json` exists and
-     is non-empty. If empty, verify that the GCP baseline was deployed before
-     GCD so the service account key was generated:
+  ```bash
+  MD=http://metadata.google.internal/computeMetadata/v1/instance
+  curl -s -H 'Metadata-Flavor: Google' "$MD/service-accounts/default/email"
+  echo
+  curl -s -H 'Metadata-Flavor: Google' "$MD/service-accounts/default/scopes"
+  sudo ls -l /opt/sts-agent/s3.env
+  sudo sh -c 'grep -h "^F" /var/log/sts_agent_logs/agent.*.log.FATAL.* | tail -3'
+  ```
 
-     ```bash
-     sudo ls -l /opt/creds/key.json
-     ```
+- **Source Route over the HA VPN**: The source endpoint must resolve to the GCP
+  Private Service Connect IP (`10.100.100.1` by default) and answer over the HA
+  VPN. Any HTTP status code means that the endpoint is reachable; a timeout
+  points to the VPN tunnels or BGP sessions.
 
-- **GCSFuse Destination Mount**: Verify that the destination bucket is
-     mounted at `/mnt/gcs-destination`:
-
-     ```bash
-     mountpoint /mnt/gcs-destination
-     df -h | grep gcs-destination
-     ```
-
-- **Outbound Network & DNS Resolution**: Verify that Cloud NAT allows
-     outbound DNS and HTTPS connectivity:
-
-     ```bash
-     dig A gcr.io +short
-     dig A www.googleapis.com +short
-     curl -I https://www.googleapis.com
-     ```
+  ```bash
+  dig +short storage.googleapis.com
+  curl -sS -o /dev/null -w '%{http_code}\n' https://storage.googleapis.com
+  ```
 
 ---
 

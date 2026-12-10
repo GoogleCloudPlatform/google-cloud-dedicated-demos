@@ -100,9 +100,3 @@ output "source_bucket_name" {
   value       = module.core.source_bucket_name
   sensitive   = true
 }
-
-output "transfer_job_name" {
-  description = "The name of the created transfer job"
-  value       = module.core.transfer_job_name
-  sensitive   = true
-}

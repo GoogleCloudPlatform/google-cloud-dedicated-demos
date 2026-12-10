@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # Copyright 2026 Google LLC
 #
@@ -15,156 +15,201 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+#
+# Bootstraps the Storage Transfer Service (STS) agent on the private GCD VM.
+#
+# The agent joins the agent pool in this universe as the service account of the
+# VM, through the metadata server, so it needs no service account key. It reads
+# the GCP source bucket through the Cloud Storage XML (S3-compatible) API with
+# an HMAC key, routed over HA VPN and Private Service Connect, and writes
+# directly to the GCD destination bucket. The HMAC key comes from a private
+# bucket in this universe, read as the VM service account.
+# Compute Engine runs this script on every boot. When the network is down, a
+# reboot keeps the installed tools, the cached agent image, and the credentials
+# of the previous boot.
 
-set -euo pipefail
+set -Eeuo pipefail
+IFS=$'\n\t'
 
-# --- LOGGING SETUP ---
-# Redirect all stdout and stderr to both /var/log/sts-agent-startup.log AND the system serial console
-LOG_FILE="/var/log/sts-agent-startup.log"
-mkdir -p "$(dirname "${LOG_FILE}")"
-touch "${LOG_FILE}" && chmod 644 "${LOG_FILE}"
-ln -sf "${LOG_FILE}" /root/script_log.txt
-ln -sf "${LOG_FILE}" /var/log/script_log.txt
+readonly LOG_FILE="/var/log/sts-agent-startup.log"
+readonly METADATA_URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
+readonly TOKEN_URL="http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+readonly CREDS_DIR="/opt/sts-agent"
+readonly S3_ENV_FILE="${CREDS_DIR}/s3.env"
+readonly AGENT_LOG_DIR="/var/log/sts_agent_logs"
+readonly CONTAINER_NAME="sts-agent"
+# S3-compatible endpoint of the GCP source bucket. The private DNS zone of this
+# VPC resolves it to the GCP Private Service Connect IP behind the HA VPN.
+readonly SOURCE_ENDPOINT="storage.googleapis.com"
 
-exec > >(tee -a "${LOG_FILE}") 2>&1
+TMP_DIR=""
 
-trap 'echo "=== ERROR: Startup script failed on line $LINENO at $(date -u) ==="' ERR
-
-echo "=== [Bootstrap Started at $(date -u)] ==="
-echo "Full execution log captured at: ${LOG_FILE} (and symlinked at /var/log/script_log.txt)"
-
-# --- CONFIGURATION VARIABLES (Querying VM Metadata directly) ---
-METADATA_URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
-
-# Print instance metadata attribute $1, or $2 (default) if it is not set.
-metadata() {
-    curl -s -f -H 'Metadata-Flavor: Google' "${METADATA_URL}/$1" 2>/dev/null || echo "${2:-}"
+# Removes temporary files and reports a failed bootstrap.
+cleanup() {
+    local -r exit_code="$?"
+    if [[ -n ${TMP_DIR} ]]; then
+        rm -rf "${TMP_DIR}"
+    fi
+    if ((exit_code != 0)); then
+        echo "=== ERROR: bootstrap failed with exit code ${exit_code} at $(date -u) ==="
+    fi
 }
 
-DEST_BUCKET_NAME="$(metadata DEST_BUCKET_NAME "${DEST_BUCKET_NAME:-}")"
-AGENT_POOL_NAME="$(metadata AGENT_POOL_NAME "${AGENT_POOL_NAME:-}")"
-PROJECT_ID="$(metadata PROJECT_ID "${PROJECT_ID:-}")"
-# Sovereign (GCD) Cloud Storage host; override via the STORAGE_HOST metadata attribute.
-STORAGE_HOST="$(metadata STORAGE_HOST "${STORAGE_HOST:-storage.apis-berlin-build0.goog}")"
-MOUNT_POINT="/mnt/gcs-destination"
+# Prints the instance metadata attribute $1 and fails if it is not set.
+metadata() {
+    local -r key="$1"
+    curl -sSf -H 'Metadata-Flavor: Google' "${METADATA_URL}/${key}"
+}
 
-if [ -z "${DEST_BUCKET_NAME}" ] || [ -z "${AGENT_POOL_NAME}" ] || [ -z "${PROJECT_ID}" ]; then
-    echo "FATAL ERROR: DEST_BUCKET_NAME, AGENT_POOL_NAME, or PROJECT_ID metadata attributes are missing!"
-    echo "You must pass --metadata=DEST_BUCKET_NAME=...,AGENT_POOL_NAME=...,PROJECT_ID=... when creating this VM."
-    exit 1
-fi
-echo "Loaded configuration from VM metadata: DEST_BUCKET_NAME=${DEST_BUCKET_NAME}, AGENT_POOL_NAME=${AGENT_POOL_NAME}, PROJECT_ID=${PROJECT_ID}, STORAGE_HOST=${STORAGE_HOST}"
+# Prints an OAuth access token of the VM service account.
+access_token() {
+    local response
+    response="$(curl -sSf -H 'Metadata-Flavor: Google' "${TOKEN_URL}")" || return 1
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])' <<<"${response}"
+}
 
-echo "=== [1/5] Updating and Installing System Packages ==="
-# NOTE: All outbound HTTPS queries for *.googleapis.com and *.gcr.io are routed natively via Cloud NAT.
-export DEBIAN_FRONTEND=noninteractive
-echo "Updating package lists over Cloud NAT..."
-apt-get update -y
-echo "Installing system packages (curl, gnupg, lsb-release, fd-find, fuse, dnsutils)..."
-apt-get install -y curl apt-transport-https ca-certificates gnupg lsb-release fd-find fuse dnsutils
+# Prints the object $3 of the Cloud Storage bucket $2 in the universe $1, read
+# as the VM service account. The retries cover IAM propagation after the apply.
+read_object() {
+    local -r universe_domain="$1" bucket="$2" object="$3"
+    local token
+    token="$(access_token)" || return 1
+    # Pass the token on stdin, so that it doesn't show in the process list.
+    curl -sSf --retry 5 --retry-delay 10 --retry-all-errors -H @- \
+        "https://storage.${universe_domain}/storage/v1/b/${bucket}/o/${object}?alt=media" \
+        <<<"Authorization: Bearer ${token}"
+}
 
-# Symlink fd if needed (Ubuntu/Debian installs as fdfind)
-if ! command -v fd &>/dev/null && command -v fdfind &>/dev/null; then
-    ln -s "$(command -v fdfind)" /usr/local/bin/fd
-fi
+# Succeeds if the KEY=value lines in $2 set a non-empty value for key $1.
+has_value() {
+    local -r key="$1" content="$2"
+    grep -Eq "^${key}=.+" <<<"${content}"
+}
 
-# Install official Google Cloud gcsfuse repository using modern keyring (apt-key deprecated in Debian 13/Trixie)
-if ! command -v gcsfuse &>/dev/null; then
-    echo "Installing gcsfuse via signed-by keyring..."
-    export GCSFUSE_REPO="gcsfuse-$(lsb_release -c -s)"
-    mkdir -p /etc/apt/keyrings
-    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor --yes -o /etc/apt/keyrings/cloud.google.gpg
-    echo "deb [signed-by=/etc/apt/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt ${GCSFUSE_REPO} main" | tee /etc/apt/sources.list.d/gcsfuse.list
-    apt-get update -y && apt-get install -y gcsfuse
-fi
+# Writes the content $2 to the file $1, readable only by root.
+write_secret_file() {
+    local -r path="$1" content="$2"
+    (
+        umask 077
+        printf '%s\n' "${content}" >"${path}"
+    )
+}
 
-# Install Docker Daemon if not present
-if ! command -v docker &>/dev/null; then
-    echo "Installing Docker over Cloud NAT..."
-    curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-    sh /tmp/get-docker.sh
-    rm -f /tmp/get-docker.sh
-fi
-systemctl enable docker --now
+# Installs the missing tools and Docker. Reboots skip apt-get, so that a Cloud
+# NAT or mirror outage doesn't stop an agent that is already provisioned.
+install_tools() {
+    echo "=== [1/4] Installing missing tools and Docker over Cloud NAT ==="
+    local -a packages=()
+    command -v curl >/dev/null 2>&1 || packages+=(curl)
+    command -v dig >/dev/null 2>&1 || packages+=(dnsutils)
+    command -v python3 >/dev/null 2>&1 || packages+=(python3)
+    [[ -f /etc/ssl/certs/ca-certificates.crt ]] || packages+=(ca-certificates)
+    if ((${#packages[@]} > 0)); then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
+        apt-get install -y --no-install-recommends "${packages[@]}"
+    else
+        echo "All tools are installed; skipping apt-get."
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        TMP_DIR="$(mktemp -d)"
+        curl -fsSL https://get.docker.com -o "${TMP_DIR}/get-docker.sh"
+        sh "${TMP_DIR}/get-docker.sh"
+    fi
+    systemctl enable docker --now
+}
 
-# Verify Cloud NAT DNS resolution before proceeding
-echo "Verifying external DNS resolution for www.googleapis.com, gcr.io, and ${STORAGE_HOST} over Cloud NAT:"
-dig A www.googleapis.com +short || true
-dig A gcr.io +short || true
-dig A "${STORAGE_HOST}" +short || true
+# Writes the S3 credentials of the source from the bucket $2 in the universe $1
+# to S3_ENV_FILE. If the bucket can't be read, keeps the file of the previous
+# boot.
+write_s3_credentials() {
+    local -r universe_domain="$1" bucket="$2"
+    echo "=== [2/4] Reading the S3 source credentials from gs://${bucket} ==="
+    local s3_creds
+    if ! s3_creds="$(read_object "${universe_domain}" "${bucket}" s3.env)"; then
+        if [[ -s ${S3_ENV_FILE} ]]; then
+            echo "WARNING: cannot read gs://${bucket};" \
+                "reusing the credentials of the previous boot."
+            return 0
+        fi
+        echo "FATAL: cannot read the S3 source credentials from gs://${bucket}."
+        return 1
+    fi
+    if ! has_value AWS_ACCESS_KEY_ID "${s3_creds}" || ! has_value AWS_SECRET_ACCESS_KEY "${s3_creds}"; then
+        echo "FATAL: gs://${bucket}/s3.env is incomplete." \
+            "Apply terraform/envs/gcp before terraform/envs/gcd."
+        return 1
+    fi
+    install -d -m 0700 "${CREDS_DIR}"
+    write_secret_file "${S3_ENV_FILE}" "${s3_creds}"
+}
 
-echo "=== [2/5] Preparing Credentials File (/opt/creds/key.json) ==="
-mkdir -p /opt/creds
+check_source_route() {
+    echo "=== [3/4] Resolving the S3-compatible source ${SOURCE_ENDPOINT} ==="
+    # Expect the PSC IP (for example 10.100.100.1). Reading the source needs the
+    # HA VPN; registering the agent in this universe does not.
+    dig +short "${SOURCE_ENDPOINT}" || true
+}
 
-# Defensive cleanup: if /opt/creds/key.json was created as an empty directory by a previous failed docker run bind-mount, remove it
-if [ -d /opt/creds/key.json ]; then
-    echo "Cleaning up invalid directory at /opt/creds/key.json..."
-    rm -rf /opt/creds/key.json
-fi
+run_agent() {
+    local -r image="$1" project_id="$2" agent_pool="$3" universe_domain="$4"
+    echo "=== [4/4] Starting the STS agent container from ${image} ==="
+    mkdir -p "${AGENT_LOG_DIR}"
+    # Pull before removing the old container: if the registry or Cloud NAT is
+    # unavailable on reboot, the cached image still starts the agent.
+    if ! docker pull "${image}"; then
+        if ! docker image inspect "${image}" >/dev/null 2>&1; then
+            echo "FATAL: cannot pull ${image}, and no cached copy exists."
+            return 1
+        fi
+        echo "WARNING: cannot pull ${image}; starting the cached copy."
+    fi
+    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    # The agent authenticates as the VM service account through the metadata
+    # server. --universe-domain points it at the STS, Pub/Sub, and Cloud Storage
+    # endpoints of this universe and at its agent binary bucket.
+    docker run -d \
+        --name "${CONTAINER_NAME}" \
+        --restart=always \
+        --network host \
+        --ulimit memlock=64000000 \
+        --env-file "${S3_ENV_FILE}" \
+        -v "${AGENT_LOG_DIR}:/agent_logs" \
+        "${image}" \
+        --project-id="${project_id}" \
+        --agent-pool="${agent_pool}" \
+        --hostname="$(hostname)" \
+        --universe-domain="${universe_domain}" \
+        --log-dir=/agent_logs \
+        --alsologtostderr \
+        --v=2
+}
 
-if curl -s -f http://metadata.google.internal/computeMetadata/v1/instance/attributes/creds-json -H "Metadata-Flavor: Google" >/tmp/key.json 2>/dev/null; then
-    mv -f /tmp/key.json /opt/creds/key.json
-    chmod 600 /opt/creds/key.json
-    echo "Credentials successfully written to /opt/creds/key.json from metadata."
-elif [ ! -f /opt/creds/key.json ]; then
-    echo "FATAL ERROR: /opt/creds/key.json not found and 'creds-json' metadata attribute is missing!"
-    echo "You must pass ',creds-json=path/to/sts-agent-reader-key.json' in --metadata-from-file when creating this VM."
-    exit 1
-fi
+main() {
+    mkdir -p "$(dirname "${LOG_FILE}")"
+    touch "${LOG_FILE}"
+    chmod 644 "${LOG_FILE}"
+    # Mirror all output to the log file and the serial console.
+    exec > >(tee -a "${LOG_FILE}") 2>&1
+    trap cleanup EXIT
+    trap 'echo "=== ERROR: command failed on line ${LINENO} ==="' ERR
+    echo "=== [Bootstrap started at $(date -u)] ==="
 
-echo "=== [3/5] Preparing and Mounting GCS Destination Directory ==="
-mkdir -p "${MOUNT_POINT}"
-mkdir -p /var/log/sts_agent_logs
-chmod 755 /var/log/sts_agent_logs
+    local image project_id agent_pool universe_domain secrets_bucket
+    image="$(metadata AGENT_IMAGE)"
+    project_id="$(metadata PROJECT_ID)"
+    agent_pool="$(metadata AGENT_POOL_NAME)"
+    universe_domain="$(metadata UNIVERSE_DOMAIN)"
+    secrets_bucket="$(metadata SECRETS_BUCKET)"
+    echo "Configuration: PROJECT_ID=${project_id}, AGENT_POOL_NAME=${agent_pool}," \
+        "UNIVERSE_DOMAIN=${universe_domain}, SECRETS_BUCKET=${secrets_bucket}," \
+        "AGENT_IMAGE=${image}"
 
-# Ensure /etc/fuse.conf allows 'allow_other'
-if grep -q "^#user_allow_other" /etc/fuse.conf; then
-    sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf
-elif ! grep -q "^user_allow_other" /etc/fuse.conf; then
-    echo "user_allow_other" >>/etc/fuse.conf
-fi
+    install_tools
+    write_s3_credentials "${universe_domain}" "${secrets_bucket}"
+    check_source_route
+    run_agent "${image}" "${project_id}" "${agent_pool}" "${universe_domain}"
+    echo "=== [Bootstrap completed at $(date -u)] ==="
+}
 
-# Idempotently mount GCS destination bucket with secure permissions using native VM metadata auth (no --key-file)
-if ! mountpoint -q "${MOUNT_POINT}"; then
-    echo "Mounting bucket '${DEST_BUCKET_NAME}' to '${MOUNT_POINT}' via Sovereign endpoint (${STORAGE_HOST}:443)..."
-    gcsfuse --custom-endpoint="${STORAGE_HOST}:443" \
-        --implicit-dirs \
-        -o allow_other \
-        --dir-mode=0755 \
-        --file-mode=0644 \
-        "${DEST_BUCKET_NAME}" "${MOUNT_POINT}"
-else
-    echo "Bucket is already mounted at ${MOUNT_POINT}."
-fi
-
-echo "=== [4/5] Launching Storage Transfer Agent Docker Container ==="
-# Stop and clean up any failing/old containers
-docker stop sts-agent 2>/dev/null || true
-docker rm sts-agent 2>/dev/null || true
-
-echo "Pulling tsop-agent image via Cloud NAT..."
-docker pull gcr.io/cloud-ingest/tsop-agent:latest
-
-echo "Starting tsop-agent container without undefined trailing flags..."
-# NOTE: Single volume mount (-v /opt/creds/key.json:/opt/creds/key.json) is used because --creds-file=/opt/creds/key.json
-# reads directly from /opt/creds.
-# Do NOT mount inside /transfer_root as that crosses the gcsfuse boundary and triggers runc permission denied errors.
-# NOTE: Do NOT pass --disable-upgrade, --stable-url, or --enable-mount-directory (prevents Exit Code 2 crash).
-# NOTE: autoupdate.py natively downloads agent-linux_amd64.tar.gz via Cloud NAT / Private VIP over HTTPS on startup.
-docker run -d --ulimit memlock=64000000 \
-    --name sts-agent \
-    --restart=always \
-    --network host \
-    -v /opt/creds/key.json:/opt/creds/key.json \
-    -v "${MOUNT_POINT}:/transfer_root" \
-    -v /var/log/sts_agent_logs:/agent_logs \
-    gcr.io/cloud-ingest/tsop-agent:latest \
-    --project-id="${PROJECT_ID}" \
-    --creds-file=/opt/creds/key.json \
-    --agent-pool="${AGENT_POOL_NAME}" \
-    --hostname="$(hostname)" \
-    --log-dir=/agent_logs \
-    --alsologtostderr \
-    --v=2
-
-echo "=== [5/5] Bootstrap Completed Successfully at $(date -u) ==="
+main "$@"

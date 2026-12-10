@@ -47,13 +47,18 @@ output "dashboard_id" {
 }
 
 output "source_bucket_name" {
-  description = "Source bucket name on GCP"
+  description = "S3-compatible source bucket name on GCP"
   value       = length(module.sts) > 0 ? module.sts[0].source_bucket_name : null
 }
 
 output "transfer_job_name" {
-  description = "The name of the created transfer job"
+  description = "The name of the S3-compatible to Cloud Storage transfer job on GCD"
   value       = length(module.sts) > 0 ? module.sts[0].transfer_job_name : null
+}
+
+output "agent_pool_name" {
+  description = "The name of the Storage Transfer Service agent pool on GCD"
+  value       = length(module.sts) > 0 ? module.sts[0].agent_pool_name : null
 }
 
 output "dest_bucket_name" {

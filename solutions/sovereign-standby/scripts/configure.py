@@ -150,10 +150,10 @@ def ask_shared(modules: dict) -> dict:
         shared["repl_password"] = prompt_secret("Cloud SQL replication password", "REPLACE_ME")
 
     if modules["sts"]:
-        shared["source_bucket_name"] = prompt_str("GCS source bucket (GCP)", "source-bucket")
-        shared["dest_bucket_name"] = prompt_str("GCS destination bucket (GCD)", "destination-bucket")
-        shared["agent_pool_name"] = prompt_str("STS agent pool name", "sts-agent-pool")
-        shared["transfer_job_name"] = prompt_str("STS transfer job name", "gcs-to-gcs-over-posix-on-demand")
+        shared["source_bucket_name"] = prompt_str("S3-compatible source bucket (GCP)", "source-bucket")
+        shared["dest_bucket_name"] = prompt_str("Destination bucket (GCD)", "destination-bucket")
+        shared["agent_pool_name"] = prompt_str("STS agent pool name (GCD)", "sts-agent-pool")
+        shared["transfer_job_name"] = prompt_str("STS transfer job name (GCD)", "gcs-to-gcs-over-s3-on-demand")
         shared["sts_agent_vm_name"] = prompt_str("STS agent VM name (GCD)", "sts-agent-vm")
 
     if modules["network"]:
@@ -250,17 +250,15 @@ def build_env_config(env: str, universes: dict, shared: dict, modules: dict) -> 
 
     if modules["sts"]:
         if is_gcp:
-            config["gcs"] = {
-                "source_bucket_name": shared["source_bucket_name"],
-                "agent_pool_name": shared["agent_pool_name"],
-                "transfer_job_name": shared["transfer_job_name"],
-            }
+            # S3-compatible source: the bucket and its read-only HMAC key live in GCP.
+            config["gcs"] = {"source_bucket_name": shared["source_bucket_name"]}
         else:
+            # The transfer job, agent pool, agent VM, and destination bucket live in GCD.
             config["gcs"] = {
-                "gcp_project_id": peer["project_id"],
                 "dest_bucket_name": shared["dest_bucket_name"],
                 "dest_bucket_location": me.get("region", defaults["region"]),
                 "agent_pool_name": shared["agent_pool_name"],
+                "transfer_job_name": shared["transfer_job_name"],
                 "sts_agent_vm_name": shared["sts_agent_vm_name"],
             }
 

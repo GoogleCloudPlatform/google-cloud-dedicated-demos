@@ -49,9 +49,14 @@ network:
   google_apis_psc_ip: 10.100.100.1
 
 gcs:
+  # Used when is_gcp: true (S3-compatible source bucket in GCP)
   source_bucket_name: "source-bucket"
+  # Used when is_gcp: false (transfer job, agent pool, and agent VM in GCD)
+  dest_bucket_name: "destination-bucket"
+  dest_bucket_location: "u-germany-northeast1"
   agent_pool_name: "sts-agent-pool"
-  transfer_job_name: "gcs-to-gcs-over-posix-on-demand"
+  transfer_job_name: "gcs-to-gcs-over-s3-on-demand" # Must not start with OPI
+  sts_agent_vm_name: "sts-agent-vm"
 
 cloudsql_db:
   admin_password: "REPLACE_ME" # pragma: allowlist secret

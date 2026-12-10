@@ -100,3 +100,15 @@ output "dest_bucket_name" {
   value       = module.core.dest_bucket_name
   sensitive   = true
 }
+
+output "transfer_job_name" {
+  description = "The name of the S3-compatible to Cloud Storage transfer job"
+  value       = module.core.transfer_job_name
+  sensitive   = true
+}
+
+output "agent_pool_name" {
+  description = "The name of the Storage Transfer Service agent pool"
+  value       = module.core.agent_pool_name
+  sensitive   = true
+}

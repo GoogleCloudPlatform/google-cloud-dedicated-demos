@@ -20,15 +20,15 @@ variable "prefix" {
   description = "Prefix for resource names"
 }
 
-variable "enable_sts_control_plane" {
+variable "enable_sts_source" {
   type        = bool
-  description = "Enable creation of STS Control Plane resources in Universe A (GCP)"
+  description = "Create the S3-compatible source in Universe A (GCP): source bucket, reader service account, and HMAC key"
   default     = false
 }
 
-variable "enable_sts_data_plane" {
+variable "enable_sts_destination" {
   type        = bool
-  description = "Enable creation of STS Data Plane resources in Universe B (GCD)"
+  description = "Create the STS control and data plane in Universe B (GCD): destination bucket, agent pool, transfer job, and agent VM"
   default     = false
 }
 
@@ -37,12 +37,11 @@ variable "project_id" {
   description = "Project ID of the target deployment environment"
 }
 
-variable "gcp_project_id" {
+variable "universe_domain" {
   type        = string
-  description = "Project ID of Universe A (GCP) used for metadata query in GCD agent"
-  default     = ""
+  description = "Universe domain of the target environment. GCP derives the S3-compatible endpoint from it; GCD passes it to the agent as --universe-domain"
+  default     = "googleapis.com"
 }
-
 
 variable "zone" {
   type        = string
@@ -74,6 +73,13 @@ variable "sts_agent_vm_name" {
   default     = "sts-agent-vm"
 }
 
+variable "agent_image" {
+  type        = string
+  description = "Container image of the Storage Transfer Service agent, pulled through Cloud NAT"
+  default     = "gcr.io/cloud-ingest/tsop-agent:latest"
+  nullable    = false
+}
+
 variable "source_bucket_name" {
   type        = string
   description = "Name of the GCS source bucket created in Universe A (GCP)"
@@ -92,10 +98,14 @@ variable "dest_bucket_location" {
 
 variable "agent_pool_name" {
   type        = string
-  description = "Name of the Storage Transfer Service Agent Pool"
+  description = "Name of the Storage Transfer Service agent pool in Universe B (GCD)"
+  default     = "sts-agent-pool"
+  nullable    = false
 }
 
 variable "transfer_job_name" {
   type        = string
-  description = "Name of the Storage Transfer Job"
+  description = "Name of the S3-compatible to Cloud Storage transfer job in Universe B (GCD). Must not start with OPI"
+  default     = "gcs-to-gcs-over-s3-on-demand"
+  nullable    = false
 }
